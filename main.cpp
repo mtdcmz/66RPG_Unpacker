@@ -557,7 +557,7 @@ void print_banner() {
     \::/  /        /:/  /                      /:/  /       \:\__\        |:|  |        \:\__\        |:|  |
      \/__/         \/__/                       \/__/         \/__/         \|__|         \/__/         \|__|    Ver. 0.1
 
-https://github.com/mtdcmz/66rpg_unpacker
+https://github.com/mtdcmz/66RPG_Unpacker
 )" << std::endl;
 }
 
