@@ -156,7 +156,6 @@ const unsigned char MD5::PADDING[64] = { 0x80 };
 // Helper Functions
 // =============================================================
 
-// Helper to calculate MD5 of a file
 std::string calculate_file_md5(const fs::path& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "";
@@ -170,7 +169,6 @@ std::string calculate_file_md5(const fs::path& path) {
     return md5.hexdigest();
 }
 
-// Convert string to lower case
 std::string to_lower(const std::string& s) {
     std::string result = s;
     std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c){ return std::tolower(c); });
@@ -181,7 +179,6 @@ std::string to_lower(const std::string& s) {
 // Windows Unicode Path Helpers
 // =============================================================
 #ifdef _WIN32
-// Convert UTF-8 string to wide string (UTF-16)
 std::wstring utf8_to_wide(const std::string& str) {
     if (str.empty()) return std::wstring();
     int size_needed = MultiByteToWideChar(CP_UTF8, 0, str.c_str(), (int)str.size(), NULL, 0);
@@ -190,7 +187,6 @@ std::wstring utf8_to_wide(const std::string& str) {
     return wstr;
 }
 
-// Convert wide string (UTF-16) to UTF-8 string
 std::string wide_to_utf8(const std::wstring& wstr) {
     if (wstr.empty()) return std::string();
     int size_needed = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), (int)wstr.size(), NULL, 0, NULL, NULL);
@@ -199,7 +195,6 @@ std::string wide_to_utf8(const std::wstring& wstr) {
     return str;
 }
 
-// Convert ANSI (system codepage) to wide string
 std::wstring ansi_to_wide(const std::string& str) {
     if (str.empty()) return std::wstring();
     int size_needed = MultiByteToWideChar(CP_ACP, 0, str.c_str(), (int)str.size(), NULL, 0);
@@ -208,29 +203,42 @@ std::wstring ansi_to_wide(const std::string& str) {
     return wstr;
 }
 
-// Safe path conversion for Windows with Chinese characters
 fs::path safe_path(const char* path_str) {
-    // First try to convert as ANSI (system codepage) since command line args on Windows use ANSI
     std::wstring wpath = ansi_to_wide(std::string(path_str));
     return fs::path(wpath);
 }
 
-// Safe path string output for display
 std::string path_to_display(const fs::path& p) {
     try {
         return p.string();
     } catch (...) {
-        // Fallback: convert wide string to UTF-8 for display
         return wide_to_utf8(p.wstring());
     }
 }
+
+fs::path utf8_to_path(const std::string& str) {
+    return fs::path(utf8_to_wide(str));
+}
+
+// Convert fs::path to UTF-8 string for storage in .oge files
+std::string path_to_utf8(const fs::path& p) {
+    return wide_to_utf8(p.wstring());
+}
 #else
-// Non-Windows: just use the string directly
 fs::path safe_path(const char* path_str) {
     return fs::path(path_str);
 }
 
 std::string path_to_display(const fs::path& p) {
+    return p.string();
+}
+
+fs::path utf8_to_path(const std::string& str) {
+    return fs::path(str);
+}
+
+std::string path_to_utf8(const fs::path& p) {
+    // On Linux/Unix we assume the native encoding is UTF-8
     return p.string();
 }
 #endif
@@ -254,7 +262,6 @@ public:
 
     size_t pos() const { return _pos; }
     size_t size() const { return _data.size(); }
-    void set_pos(size_t p) { _pos = p; }
 
     bool has_bytes(size_t len) const {
         return _pos + len <= _data.size();
@@ -263,14 +270,6 @@ public:
     int32_t read_s32() {
         if (_pos + 4 > _data.size()) throw std::runtime_error("EOF");
         int32_t val;
-        memcpy(&val, &_data[_pos], 4); // Little endian assumptions for MinGW/x86
-        _pos += 4;
-        return val;
-    }
-
-    uint32_t read_u32() {
-        if (_pos + 4 > _data.size()) throw std::runtime_error("EOF");
-        uint32_t val;
         memcpy(&val, &_data[_pos], 4);
         _pos += 4;
         return val;
@@ -285,19 +284,347 @@ public:
 
     std::string read_string() {
         int32_t len = read_s32();
-        if (len <= 0) return "";
+        if (len <= 0 || len > 100000) return "";
         return read_bytes(len);
-    }
-    
-    // Helper to just skip bytes without reading
-    void skip(size_t len) {
-         if (_pos + len > _data.size()) throw std::runtime_error("EOF");
-         _pos += len;
     }
 };
 
 // =============================================================
-// Main Application Logic
+// OGE Packer (New functionality)
+// =============================================================
+
+class OgePacker {
+    fs::path source_dir;      // directory containing resource folders (audio, data, font, graphics)
+    fs::path output_dir;      // parent directory where map.oge and game.oge will be written
+
+public:
+    OgePacker(const fs::path& src) : source_dir(fs::absolute(src)) {
+        output_dir = source_dir.parent_path();
+    }
+
+    // Check if source_dir contains at least one of the expected resource folders (case-insensitive)
+    bool has_resource_folders() const {
+        std::vector<std::string> targets = {"audio", "data", "font", "graphics"};
+        for (const auto& t : targets) {
+            for (auto& entry : fs::directory_iterator(source_dir)) {
+                if (entry.is_directory()) {
+                    std::string dirname = to_lower(entry.path().filename().string());
+                    if (dirname == t) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool pack() {
+        if (!fs::exists(source_dir) || !fs::is_directory(source_dir)) {
+            std::cout << "Error: Source path is not a valid directory." << std::endl;
+            return false;
+        }
+
+        if (!has_resource_folders()) {
+            std::cout << "Source directory does not contain any of the expected resource folders (audio, data, font, graphics)." << std::endl;
+            return false;
+        }
+
+        // Collect all regular files recursively
+        std::vector<fs::path> files;
+        for (auto& p : fs::recursive_directory_iterator(source_dir)) {
+            if (p.is_regular_file()) {
+                files.push_back(p.path());
+            }
+        }
+
+        if (files.empty()) {
+            std::cout << "No files found to pack." << std::endl;
+            return false;
+        }
+
+        fs::path game_oge_path = output_dir / "game.oge";
+        fs::path map_oge_path = output_dir / "map.oge";
+
+        std::ofstream game_ofs(game_oge_path, std::ios::binary);
+        if (!game_ofs) {
+            std::cout << "Failed to create game.oge" << std::endl;
+            return false;
+        }
+
+        struct Item {
+            std::string rel_path;   // relative path in UTF-8, using forward slashes
+            std::string md5;
+            int32_t size;
+            int32_t start;          // offset in game.oge
+        };
+        std::vector<Item> items;
+
+        std::cout << "Packing " << files.size() << " files..." << std::endl;
+
+        int32_t current_pos = 0;
+        char buffer[8192];
+
+        for (const auto& file : files) {
+            // Compute relative path (with generic separators) and convert to UTF-8
+            fs::path rel = fs::relative(file, source_dir);
+            std::string rel_utf8 = path_to_utf8(rel);  // already uses forward slashes
+
+            // Get file size (ensure it fits in int32)
+            std::error_code ec;
+            uintmax_t fsize = fs::file_size(file, ec);
+            if (ec || fsize > INT32_MAX) {
+                std::cout << "Skip file (size error): " << rel_utf8 << std::endl;
+                continue;
+            }
+            int32_t size = static_cast<int32_t>(fsize);
+
+            // Calculate MD5
+            std::string md5 = calculate_file_md5(file);
+            if (md5.empty()) {
+                std::cout << "Skip file (MD5 calculation failed): " << rel_utf8 << std::endl;
+                continue;
+            }
+
+            // Open source file for reading
+            std::ifstream ifs(file, std::ios::binary);
+            if (!ifs) {
+                std::cout << "Skip file (cannot open): " << rel_utf8 << std::endl;
+                continue;
+            }
+
+            int32_t start = current_pos;
+
+            // Copy data to game.oge
+            while (ifs) {
+                ifs.read(buffer, sizeof(buffer));
+                std::streamsize bytes = ifs.gcount();
+                if (bytes > 0) {
+                    game_ofs.write(buffer, bytes);
+                    current_pos += static_cast<int32_t>(bytes);
+                }
+            }
+
+            items.push_back({rel_utf8, md5, size, start});
+            std::cout << "Packed: " << rel_utf8 << std::endl;
+        }
+
+        game_ofs.close();
+
+        // Write map.oge (index file)
+        std::ofstream map_ofs(map_oge_path, std::ios::binary);
+        if (!map_ofs) {
+            std::cout << "Failed to create map.oge" << std::endl;
+            return false;
+        }
+
+        // Header: magic "ORGRES" (6 bytes)
+        map_ofs.write("ORGRES", 6);
+
+        // Version (int32)
+        int32_t version = 0;
+        map_ofs.write(reinterpret_cast<const char*>(&version), 4);
+
+        // Number of files (int32)
+        int32_t count = static_cast<int32_t>(items.size());
+        map_ofs.write(reinterpret_cast<const char*>(&count), 4);
+
+        // Write each file's metadata
+        for (const auto& item : items) {
+            // Filename length and data (UTF-8)
+            int32_t len = static_cast<int32_t>(item.rel_path.size());
+            map_ofs.write(reinterpret_cast<const char*>(&len), 4);
+            map_ofs.write(item.rel_path.c_str(), len);
+
+            // MD5 length and data (always 32, but we store as string)
+            len = static_cast<int32_t>(item.md5.size());
+            map_ofs.write(reinterpret_cast<const char*>(&len), 4);
+            map_ofs.write(item.md5.c_str(), len);
+
+            // File size
+            map_ofs.write(reinterpret_cast<const char*>(&item.size), 4);
+
+            // Start offset in game.oge
+            map_ofs.write(reinterpret_cast<const char*>(&item.start), 4);
+        }
+
+        map_ofs.close();
+
+        std::cout << "\nPacking completed successfully." << std::endl;
+        std::cout << "Generated: " << path_to_display(map_oge_path) << std::endl;
+        std::cout << "Generated: " << path_to_display(game_oge_path) << std::endl;
+        std::cout << "Total files packed: " << items.size() << std::endl;
+
+        return true;
+    }
+};
+
+// =============================================================
+// OGE Unpacker Logic (.oge Format)
+// =============================================================
+
+class OgeUnpacker {
+    fs::path oge_path;
+    fs::path output_path;
+
+public:
+    OgeUnpacker(const fs::path& path) {
+        oge_path = fs::absolute(path);
+        // If it's map.oge, unpack to "unpacked_resources" in the same directory
+        if (to_lower(oge_path.filename().string()) == "map.oge") {
+            output_path = oge_path.parent_path() / "unpacked_resources";
+        } else {
+            output_path = oge_path.parent_path() / (oge_path.stem().string() + "_unpacked");
+        }
+    }
+
+    bool unpack() {
+        std::ifstream f(oge_path, std::ios::binary);
+        if(!f.is_open()) return false;
+        
+        char magic_buf[6];
+        if(!f.read(magic_buf, 6)) return false;
+        
+        std::string magic(magic_buf, 6);
+        if (magic != "ORGRES") {
+            return false;
+        }
+        
+        auto read_s32 = [&f]() -> int32_t {
+            int32_t val;
+            f.read(reinterpret_cast<char*>(&val), 4);
+            return val;
+        };
+        
+        auto read_string = [&f, &read_s32]() -> std::string {
+            int32_t len = read_s32();
+            if (len <= 0 || len > 100000) return "";
+            std::string s(len, '\0');
+            f.read(&s[0], len);
+            return s;
+        };
+        
+        try {
+            int32_t ver = read_s32();
+            int32_t count = read_s32();
+            
+            if (count < 0 || count > 5000000) {
+                return false;
+            }
+            
+            struct OgeItem {
+                std::string filename;
+                std::string md5;
+                int32_t filesize;
+                int32_t startPos;
+            };
+            
+            std::vector<OgeItem> items;
+            items.reserve(count);
+            for(int i = 0; i < count; ++i) {
+                OgeItem item;
+                item.filename = read_string();
+                item.md5 = read_string();
+                item.filesize = read_s32();
+                item.startPos = read_s32();
+                if (!item.filename.empty() && f.good()) {
+                    items.push_back(item);
+                }
+            }
+            
+            if (!f.good()) return false;
+            
+            f.seekg(0, std::ios::end);
+            std::streamsize file_size = f.tellg();
+            
+            // Determine whether data is embedded in this file or in game.oge
+            bool data_in_same_file = true;
+            fs::path game_oge = oge_path.parent_path() / "game.oge";
+            if (to_lower(oge_path.filename().string()) == "map.oge" && fs::exists(game_oge)) {
+                data_in_same_file = false;
+            } else {
+                for(const auto& item : items) {
+                    if (item.startPos + item.filesize > file_size) {
+                        data_in_same_file = false;
+                        break;
+                    }
+                }
+            }
+            
+            std::ifstream gf;
+            std::ifstream* data_f = &f;
+            
+            if (!data_in_same_file) {
+                if (fs::exists(game_oge)) {
+                    gf.open(game_oge, std::ios::binary);
+                    if (gf.is_open()) {
+                        data_f = &gf;
+                        std::cout << "Using external data file: " << path_to_display(game_oge) << std::endl;
+                    }
+                } else {
+                    std::cout << "Error: Data exceeds " << path_to_display(oge_path) << " and game.oge not found." << std::endl;
+                    return false;
+                }
+            }
+            
+            std::cout << "\nStarting OGE Unpack to: " << path_to_display(output_path) << std::endl;
+            std::cout << "============================================" << std::endl;
+            fs::create_directories(output_path);
+            
+            int success = 0;
+            int fail = 0;
+            
+            auto start_time = std::chrono::high_resolution_clock::now();
+
+            char buffer[8192];
+            for(const auto& item : items) {
+                // Use utf8_to_path to handle Chinese characters in filename
+                fs::path dst = output_path / utf8_to_path(item.filename);
+                fs::create_directories(dst.parent_path());
+                std::ofstream ofs(dst, std::ios::binary);
+                
+                if (ofs) {
+                    data_f->clear();
+                    data_f->seekg(item.startPos, std::ios::beg);
+                    int32_t remaining = item.filesize;
+                    bool write_ok = true;
+                    
+                    while (remaining > 0 && data_f->good()) {
+                        int32_t to_read = std::min(remaining, (int32_t)sizeof(buffer));
+                        data_f->read(buffer, to_read);
+                        std::streamsize bytes_read = data_f->gcount();
+                        if (bytes_read == 0) {
+                            write_ok = false;
+                            break;
+                        }
+                        ofs.write(buffer, bytes_read);
+                        remaining -= bytes_read;
+                    }
+                    if (write_ok && remaining == 0) {
+                        success++;
+                    } else {
+                        std::cout << "[READ/WRITE ERROR] " << item.filename << std::endl;
+                        fail++;
+                    }
+                } else {
+                    std::cout << "[FILE CREATE ERROR] " << item.filename << std::endl;
+                    fail++;
+                }
+            }
+            
+            auto end_time = std::chrono::high_resolution_clock::now();
+            std::chrono::duration<double> elapsed = end_time - start_time;
+
+            std::cout << "============================================" << std::endl;
+            std::cout << "OGE Unpack Completed." << std::endl;
+            std::cout << "Time: " << std::fixed << std::setprecision(2) << elapsed.count() << "s" << std::endl;
+            std::cout << "Success: " << success << " | Failed: " << fail << std::endl;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+};
+
+// =============================================================
+// Original Map.bin Unpacker Logic
 // =============================================================
 
 class GameUnpacker {
@@ -313,11 +640,9 @@ public:
         output_path = base_path / "unpacked_resources";
     }
 
-    // Recursively find Map.bin (only Map.bin, not Game.bin)
-    fs::path find_map_bin() {
-        std::cout << "Searching for Map.bin..." << std::endl;
+    fs::path find_map_bin(bool quiet = false) {
+        if(!quiet) std::cout << "Searching for Map.bin..." << std::endl;
         
-        // Only search for Map.bin variants, not Game.bin
         std::vector<std::string> candidates = {"Map.bin", "map.bin", "MAP.BIN"};
         
         try {
@@ -326,39 +651,29 @@ public:
                     std::string filename;
                     try {
                         filename = p.path().filename().string();
-                    } catch (...) {
-                        // Skip files with encoding issues in filename
-                        continue;
-                    }
+                    } catch (...) { continue; }
                     for(const auto& cand : candidates) {
                         if(filename == cand) return p.path();
                     }
                 }
             }
-        } catch (const fs::filesystem_error& e) {
-             std::cerr << "Filesystem error during search: " << e.what() << std::endl;
-        }
+        } catch (...) {}
         return "";
     }
 
-    // Find shareres directory
     fs::path find_shareres() {
         std::cout << "Searching for shareres folder..." << std::endl;
         
-        // 1. Check direct subfolder first
         fs::path p1 = base_path / "shareres";
         if(fs::exists(p1) && fs::is_directory(p1)) return p1;
         
-        // 2. Recursive search
         try {
             for(auto& p: fs::recursive_directory_iterator(base_path, fs::directory_options::skip_permission_denied)) {
                 if (p.is_directory()) {
                     std::string dirname;
                     try {
                         dirname = to_lower(p.path().filename().string());
-                    } catch (...) {
-                        continue;
-                    }
+                    } catch (...) { continue; }
                     if (dirname == "shareres") {
                         return p.path();
                     }
@@ -371,13 +686,10 @@ public:
     bool parse_resources(SimpleReader& reader) {
         try {
             int32_t count = reader.read_s32();
-            
-            // Sanity check - count should be reasonable
             if (count < 0 || count > 1000000) {
                 std::cerr << "Invalid resource count: " << count << std::endl;
                 return false;
             }
-            
             std::cout << "Total resources found in map: " << count << std::endl;
             
             resources.reserve(count);
@@ -386,7 +698,6 @@ public:
                 item.filename = reader.read_string();
                 item.filesize = reader.read_s32();
                 item.md5 = reader.read_string();
-                
                 if(!item.filename.empty() && !item.md5.empty()) {
                     resources.push_back(item);
                 }
@@ -405,12 +716,8 @@ public:
             for(auto& p: fs::recursive_directory_iterator(shareres_path, fs::directory_options::skip_permission_denied)) {
                 if(p.is_regular_file()) {
                     std::string stem;
-                    try {
-                        stem = to_lower(p.path().stem().string());
-                    } catch (...) {
-                        continue;
-                    }
-                    if (stem.length() == 32) { // Looks like MD5
+                    try { stem = to_lower(p.path().stem().string()); } catch (...) { continue; }
+                    if (stem.length() == 32) { 
                         md5_index[stem].push_back(p.path());
                         count++;
                     }
@@ -422,34 +729,26 @@ public:
 
     fs::path find_resource_file(const std::string& md5) {
         std::string lower_md5 = to_lower(md5);
+        if (md5_index.count(lower_md5)) return md5_index[lower_md5][0];
         
-        // 1. Index lookup
-        if (md5_index.count(lower_md5)) {
-            return md5_index[lower_md5][0];
-        }
-        
-        // 2. Standard path structure shareres/ab/abcd...
         if (lower_md5.length() >= 2) {
             fs::path p = shareres_path / lower_md5.substr(0, 2) / lower_md5;
             if (fs::exists(p)) return p;
         }
 
-        // 3. Direct path
         fs::path p2 = shareres_path / lower_md5;
         if(fs::exists(p2)) return p2;
 
-        // 4. Extensions
         const char* exts[] = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".mp3", ".wav", ".ogg", ".txt", ".dat"};
         for(const char* ext : exts) {
             fs::path p3 = shareres_path / (lower_md5 + ext);
             if(fs::exists(p3)) return p3;
         }
-
         return "";
     }
 
     void unpack() {
-        fs::path map_file = find_map_bin();
+        fs::path map_file = find_map_bin(true);
         if (map_file.empty()) {
             std::cout << "Error: Could not find Map.bin in " << path_to_display(base_path) << std::endl;
             return;
@@ -463,7 +762,6 @@ public:
         }
         std::cout << "Found Shareres: " << path_to_display(shareres_path) << std::endl;
 
-        // Read Map.bin
         std::cout << "Reading Map data..." << std::endl;
         std::ifstream f(map_file, std::ios::binary | std::ios::ate);
         if(!f.is_open()) {
@@ -481,7 +779,6 @@ public:
         f.close();
 
         SimpleReader reader(data);
-
         if(!parse_resources(reader)) {
             std::cout << "Fatal: Failed to parse resource map." << std::endl;
             return;
@@ -496,29 +793,25 @@ public:
 
         int success = 0;
         int fail = 0;
-
         auto start_time = std::chrono::high_resolution_clock::now();
 
         for(const auto& item : resources) {
             fs::path src = find_resource_file(item.md5);
-            
             if (src.empty()) {
                 std::cout << "[MISSING] " << item.filename << " (MD5: " << item.md5 << ")" << std::endl;
                 fail++;
                 continue;
             }
 
-            fs::path dst = output_path / item.filename;
+            // Ensure Chinese characters are handled correctly
+            fs::path dst = output_path / utf8_to_path(item.filename);
             
             try {
                 fs::create_directories(dst.parent_path());
-                
-                // Copy file
                 std::ifstream ifs(src, std::ios::binary);
                 std::ofstream ofs(dst, std::ios::binary);
                 if(ifs && ofs) {
                     ofs << ifs.rdbuf();
-                    // std::cout << "[OK] " << item.filename << std::endl; // Optional: too noisy for many files
                     success++;
                 } else {
                     std::cout << "[WRITE ERROR] " << item.filename << std::endl;
@@ -543,7 +836,6 @@ public:
 };
 
 void print_banner() {
-    // Fixed ASCII art banner - removed trailing spaces before backslashes
     std::cout << R"(
       ___           ___           ___           ___           ___           ___           ___           ___
      /\__\         /\__\         /\  \         /\  \         /\  \         /\__\         /\  \         /\  \
@@ -555,14 +847,13 @@ void print_banner() {
   \:\  /:/  /      |:/:/  /       \::/  /       \::/  /   \:\  \          |:|  |      \:\ \:\__\      |:|::/  /
    \:\/:/  /       |::/  /         \/__/        /:/  /     \:\  \         |:|  |       \:\ \/__/      |:|\/__/
     \::/  /        /:/  /                      /:/  /       \:\__\        |:|  |        \:\__\        |:|  |
-     \/__/         \/__/                       \/__/         \/__/         \|__|         \/__/         \|__|    Ver. 0.1
+     \/__/         \/__/                       \/__/         \/__/         \|__|         \/__/         \|__|    Ver. 0.2
 
 https://github.com/mtdcmz/66RPG_Unpacker
 )" << std::endl;
 }
 
 int main(int argc, char* argv[]) {
-    // Set console code page to UTF-8 to handle special chars correctly in output
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
@@ -574,12 +865,9 @@ int main(int argc, char* argv[]) {
 
     try {
         if (argc > 1) {
-            // Drag and drop or command line argument
-            // Use safe_path to handle Chinese characters on Windows
             target_path = safe_path(argv[1]);
             std::cout << "Target set to: " << path_to_display(target_path) << std::endl;
         } else {
-            // Current directory
             target_path = fs::current_path();
             std::cout << "Target set to current directory: " << path_to_display(target_path) << std::endl;
         }
@@ -587,13 +875,76 @@ int main(int argc, char* argv[]) {
         if (!fs::exists(target_path)) {
             std::cerr << "Error: Path does not exist." << std::endl;
         } else {
-            // If file dropped, use its parent folder
             if (fs::is_regular_file(target_path)) {
-                target_path = target_path.parent_path();
+                std::string ext = to_lower(target_path.extension().string());
+                if (ext == ".oge") {
+                    std::cout << "\nProcessing OGE file: " << path_to_display(target_path) << std::endl;
+                    OgeUnpacker unpacker(target_path);
+                    if (!unpacker.unpack()) {
+                        std::cout << "Failed to unpack or invalid OGE file format." << std::endl;
+                    }
+                } else {
+                    // Assume it's a game root with Map.bin, try to unpack
+                    GameUnpacker unpacker(target_path.parent_path());
+                    unpacker.unpack();
+                }
+            } else if (fs::is_directory(target_path)) {
+                // --- NEW: Check if we should pack instead of unpack ---
+                OgePacker packer(target_path);
+                if (packer.has_resource_folders()) {
+                    std::cout << "\nDetected resource folders (audio/data/font/graphics). Starting PACK operation." << std::endl;
+                    packer.pack();
+                } else {
+                    // No resource folders, proceed with unpack logic
+                    bool bin_found = false;
+                    // 1. Check for legacy Map.bin formats
+                    try {
+                        for(auto& p: fs::recursive_directory_iterator(target_path, fs::directory_options::skip_permission_denied)) {
+                            if (p.is_regular_file()) {
+                                std::string fname;
+                                try { fname = to_lower(p.path().filename().string()); } catch(...) { continue; }
+                                if (fname == "map.bin") {
+                                    bin_found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch(...) {}
+
+                    if (bin_found) {
+                        std::cout << "\nFound Map.bin format game in directory." << std::endl;
+                        GameUnpacker unpacker(target_path);
+                        unpacker.unpack();
+                    }
+
+                    // 2. Scan and unpack OGE files (new engine format)
+                    int oge_count = 0;
+                    try {
+                        for(auto& p: fs::recursive_directory_iterator(target_path, fs::directory_options::skip_permission_denied)) {
+                            if (p.is_regular_file()) {
+                                std::string ext, fname;
+                                try { 
+                                    ext = to_lower(p.path().extension().string()); 
+                                    fname = to_lower(p.path().filename().string());
+                                } catch(...) { continue; }
+                                
+                                // Skip game.oge because it's parsed via map.oge natively
+                                if (ext == ".oge" && fname != "game.oge") {
+                                    std::cout << "\nFound OGE file: " << path_to_display(p.path()) << std::endl;
+                                    OgeUnpacker unpacker(p.path());
+                                    if (unpacker.unpack()) {
+                                        oge_count++;
+                                    }
+                                }
+                            }
+                        }
+                    } catch(...) {}
+                    
+                    if (!bin_found && oge_count == 0) {
+                        std::cout << "No valid Map.bin or .oge resources found in directory." << std::endl;
+                    }
+                }
             }
-            
-            GameUnpacker unpacker(target_path);
-            unpacker.unpack();
         }
     } catch (const fs::filesystem_error& e) {
         std::cerr << "Filesystem error: " << e.what() << std::endl;
